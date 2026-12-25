@@ -290,6 +290,12 @@ def infrastructure(op, stage):
 
 def main():
     stage = os.environ["VELNOR_STAGE"]
+    check(os.environ.get("CODEBUILD_BUILD_ARN", "").startswith(
+        f"arn:aws:codebuild:{os.environ['AWS_REGION']}:{os.environ['VELNOR_PRODUCTION_ACCOUNT']}:build/velnor-prod-"),
+        "approved Production CodeBuild job required")
+    check(os.environ.get("CODEBUILD_RESOLVED_SOURCE_VERSION") == os.environ.get("VELNOR_EXPECTED_SOURCE_SHA")
+          and re.fullmatch(r"[a-f0-9]{40}", os.environ.get("VELNOR_EXPECTED_SOURCE_SHA", "")),
+          "source mismatch before execution")
     with tempfile.TemporaryDirectory() as d:
         release_path = Path(d) / "release.json"
         download(os.environ["VELNOR_RECEIPT_BUCKET"], os.environ["VELNOR_RELEASE_KEY"], release_path,

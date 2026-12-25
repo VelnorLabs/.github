@@ -353,7 +353,7 @@ def execute_stage(stage, release, targets, context, plan_sha="", timeout=3300):
         verify_project(binding, component, targets)
         token = digest({"run": context, "stage": stage, "project": name})
         # SOURCE_VERSION is set by AWS, never a branch supplied by a project.
-        values = {**release_address, "VELNOR_RELEASE_SHA256": digest(release), "VELNOR_TARGETS_SHA256": digest(targets),
+        values = {**release_address, "VELNOR_EXPECTED_SOURCE_SHA": component["source_sha"], "VELNOR_RELEASE_SHA256": digest(release), "VELNOR_TARGETS_SHA256": digest(targets),
                   "VELNOR_STAGE": stage, "VELNOR_PROJECT_BINDING": name,
                   "VELNOR_CONTROLLER_RUN": context, "VELNOR_EXPECTED_PLAN_SHA256": plan_sha,
                   "VELNOR_CONTROLLER_SHA": os.environ["GITHUB_SHA"],
@@ -426,10 +426,15 @@ def main():
     parser.add_argument("--targets", default="production/targets/production.json")
     parser.add_argument("--plan-sha256", default="")
     args = parser.parse_args()
-    release = read_json(checked_file(args.release, "production/releases"))
-    targets = read_json(checked_file(args.targets, "production/targets"))
+    if args.operation in ("preview", "check-ci"):
+        release = read_json(checked_file(args.release, "production/releases"))
+        targets = read_json(checked_file(args.targets, "production/targets"))
+        summary = preview(release, targets)
+    else:
+        from dispatch import private_inputs
+        release, targets = private_inputs(github, args.operation)
+        summary = "Approved private bundle SHA256: " + os.environ["PRODUCTION_BUNDLE_SHA256"]
     validate(release, targets, ready=args.operation != "preview", scope=args.operation)
-    summary = preview(release, targets)
     print(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:

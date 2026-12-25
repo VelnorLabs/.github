@@ -11,8 +11,12 @@ on:
         type: choice
         options: [preview, infra-plan, infra-apply]
         default: preview
+      bundle_sha256:
+        description: 'Execution requires the exact SHA256 of the reviewed private promotion bundle'
+        required: false
+        type: string
       release:
-        description: 'Reviewed release JSON under production/releases/'
+        description: 'Offline preview only, public template under production/releases/'
         required: true
         type: string
         default: production/releases/candidate.json
@@ -47,11 +51,20 @@ jobs:
       - name: Validate and summarize release without cloud credentials
         env:
           RELEASE_FILE: ${{ inputs.release }}
-        run: python3 scripts/production/pipeline.py preview --release "$RELEASE_FILE"
+          OPERATION: ${{ inputs.operation }}
+          REQUESTED_BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$OPERATION" == preview ]]; then
+            python3 scripts/production/pipeline.py preview --release "$RELEASE_FILE"
+          else
+            [[ "$REQUESTED_BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            printf 'Review private bundle SHA256: %s\n' "$REQUESTED_BUNDLE_SHA256" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   execute:
     needs: preview
-    if: inputs.operation != 'preview'
+    if: inputs.operation != 'preview' && github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 300
     environment: production
@@ -59,6 +72,9 @@ jobs:
       contents: read
       id-token: write
     env:
+      REQUESTED_BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+      PRODUCTION_BUNDLE_SHA256: ${{ vars.PRODUCTION_BUNDLE_SHA256 }}
+      PRODUCTION_BUNDLE_COMMIT: ${{ vars.PRODUCTION_BUNDLE_COMMIT }}
       PRODUCTION_PIPELINES_ENABLED: ${{ vars.PRODUCTION_PIPELINES_ENABLED }}
       PRODUCTION_ACCOUNT_ID: ${{ vars.PRODUCTION_ACCOUNT_ID }}
       PRODUCTION_ROLE_ARN: ${{ vars.PRODUCTION_ROLE_ARN }}
@@ -79,7 +95,6 @@ jobs:
           git checkout -q FETCH_HEAD
       - name: Execute pinned production stages and verify receipts
         env:
-          RELEASE_FILE: ${{ inputs.release }}
           OPERATION: ${{ inputs.operation }}
           PLAN_SHA256: ${{ inputs.plan_sha256 }}
-        run: python3 scripts/production/pipeline.py "$OPERATION" --release "$RELEASE_FILE" --plan-sha256 "$PLAN_SHA256"
+        run: python3 scripts/production/pipeline.py "$OPERATION" --plan-sha256 "$PLAN_SHA256"

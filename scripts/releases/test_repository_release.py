@@ -66,3 +66,15 @@ def test_invalid_review(lock,reviewed,mutation):
     if mutation=='code-change': files.append({'filename':'app.py','status':'modified'})
     if mutation=='reader': permission['permission']='read'
     with pytest.raises(ValueError): r.reviewed_lock(lock['repository'],1)
+
+
+@pytest.mark.parametrize('repository', ['velnor-e2e','velnor-screen-contracts'])
+def test_validation_only_repositories_use_their_real_validation_workflow(lock, repository):
+    lock['repository'] = 'VelnorLabs/' + repository
+    with pytest.raises(ValueError, match='main CI required'):
+        r.validate(lock, lock['repository'])
+    lock['validation_runs'][0]['workflow'] = '.github/workflows/validate.yml'
+    r.validate(lock, lock['repository'])
+    lock['repository'] = 'VelnorLabs/velnor-web'
+    with pytest.raises(ValueError, match='main CI required'):
+        r.validate(lock, lock['repository'])

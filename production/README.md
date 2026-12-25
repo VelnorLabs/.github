@@ -238,3 +238,22 @@ References: [GitHub deployment environments](https://docs.github.com/en/actions/
 [OIDC subjects](https://docs.github.com/en/actions/reference/security/oidc),
 [CodeBuild StartBuild](https://docs.aws.amazon.com/codebuild/latest/APIReference/API_StartBuild.html),
 [CodeBuild source variables](https://docs.aws.amazon.com/codebuild/latest/userguide/build-env-ref-env-vars.html).
+
+## GitHub-only execution
+
+Local usage is limited to offline previews and tests. A fresh main-branch dispatch of the
+matching controller workflow must pass the protected Production environment. Execution
+reads a private bundle from the IaC repository at `.production/promotion.json`. The public
+preview file is never an execution input. Supply the full merged IaC commit in the
+environment variable `PRODUCTION_BUNDLE_COMMIT` and the SHA-256 of those exact JSON bytes
+in `PRODUCTION_BUNDLE_SHA256`. The dispatch must repeat that digest. The bundle contains
+`schema_version: 1`, `controller_sha` (the reviewed main workflow commit), `release`
+and `targets`. Freeze the IaC source and release it before committing the bundle.
+Use the same bundle for plan and apply. Apply also requires the reviewed plan digest.
+Keep private inventories and deployment evidence out of this public repository.
+
+Runtime checks do not replace AWS authorization. Before activation, limit OIDC trust to
+the protected controller environment, restrict it to main, deny direct human workload
+writes and direct CodeBuild starts, and scope each build role to its stage. Verify the
+negative paths and the protected reviewer before enabling execution. GitHub Actions is
+the only initiator. CodeBuild runs the private steps and verifies source before mutation.

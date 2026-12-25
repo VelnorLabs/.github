@@ -61,7 +61,8 @@ def validate(lock, repo):
                     re.fullmatch(r'[a-f0-9]{64}', item.get('sha256', '')), 'S3 version and checksum required')
     runs = lock.get('validation_runs')
     require(isinstance(runs, list) and runs, 'Development validation runs required')
-    require(any(r.get('workflow') == '.github/workflows/ci.yml' for r in runs), 'main CI required')
+    workflow = 'validate.yml' if repo in ('VelnorLabs/velnor-e2e', 'VelnorLabs/velnor-screen-contracts') else 'ci.yml'
+    require(any(r.get('workflow') == '.github/workflows/' + workflow for r in runs), 'main CI required')
     for run in runs:
         require(type(run.get('run_id')) is int and run['run_id'] > 0, 'run ID required')
         require(re.fullmatch(r'\.github/workflows/[a-zA-Z0-9_.-]+\.ya?ml', run.get('workflow', '')), 'workflow path required')
