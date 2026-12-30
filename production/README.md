@@ -257,3 +257,20 @@ the protected controller environment, restrict it to main, deny direct human wor
 writes and direct CodeBuild starts, and scope each build role to its stage. Verify the
 negative paths and the protected reviewer before enabling execution. GitHub Actions is
 the only initiator. CodeBuild runs the private steps and verifies source before mutation.
+
+### Deployment artifact checks
+
+For each application operation, include the corresponding image or archive in
+the component's reviewed repository lock. Include every container digest,
+including sidecars. Registry and bucket locations can change during promotion.
+The bytes must retain the reviewed digest. Web builds must also retain the
+reviewed source commit.
+
+When the same component has more than one distinct S3 checksum, give each
+deployable archive a `bindings` array of the applicable project keys, for
+example `["lambda-maintenance-gc", "lambda-maintenance-verify"]` for a shared
+ZIP. This prevents a different ZIP from the same repository being substituted.
+The controller compares Lambda's base64 CodeSha256 with the reviewed hex digest.
+
+Keep detailed receipts in the private evidence bucket. The public workflow
+summary shows the verified receipt count and relevant saved plan hashes.

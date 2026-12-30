@@ -8,6 +8,7 @@ every stage must return a release-bound receipt from its versioned S3 artifact.
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -121,6 +122,52 @@ def validate_operation(stage, op, targets):
             require(HASH.fullmatch(op.get("migration_set_sha256", "")), "migration set checksum required")
 
 
+def verify_artifact_binding(stage, entry, op, component):
+    """Match deployed bytes to the reviewed repository inventory, across account copies."""
+    if stage in ("infra-plan", "infra-apply"):
+        return
+    inventory = component.get("artifacts")
+    require(inventory, f"no release artifacts for {entry}")
+    # Multiple ZIPs can belong to one repository. Disambiguate by project key.
+    multiple_archives = len({a["sha256"] for a in inventory if a["kind"] == "s3"}) > 1
+    allowed = []
+    for artifact in inventory:
+        if multiple_archives and artifact["kind"] == "s3" and "bindings" not in artifact:
+            continue
+        if "bindings" in artifact:
+            bindings = artifact["bindings"]
+            require(isinstance(bindings, list) and bindings and
+                    all(isinstance(key, str) and NAME.fullmatch(key) for key in bindings),
+                    "invalid release artifact bindings")
+            if entry not in bindings:
+                continue
+        allowed.append(artifact)
+    objects = {a["sha256"] for a in allowed if a["kind"] == "s3"}
+    if stage == "web":
+        require(op["build_metadata"]["source_sha"] == component["source_sha"],
+                f"web source differs from release lock for {entry}")
+        require(objects == {op["artifact"]["sha256"]},
+                f"web checksum must match one release artifact for {entry}")
+    elif stage == "backend" and op.get("kind") == "lambda-alias":
+        require({base64.b64encode(bytes.fromhex(h)).decode() for h in objects} == {op["code_sha256"]},
+                f"Lambda checksum must match one release artifact for {entry}")
+    else:
+        digests = {a["uri"].split("@", 1)[1] for a in allowed if a["kind"] == "ecr"}
+        require(all(uri.split("@", 1)[1] in digests for uri in op["images"].values()),
+                f"container digest absent from release lock for {entry}")
+
+
+def public_summary(results):
+    """Publish only completion counts and the plan digests needed by the approver."""
+    lines = ["", "## Completed production operations", f"Verified receipts: {len(results)}"]
+    plan_fields = {"infra-plan": "plan_sha256", "infra-apply": "applied_plan_sha256"}
+    for item in results:
+        key = plan_fields.get(item.get("stage"))
+        if key and isinstance(item.get(key), str) and HASH.fullmatch(item[key]):
+            lines.append(f"{key}: {item[key]}")
+    return "\n".join(lines) + "\n"
+
+
 def validate(release, targets, ready=False, scope="release"):
     require(release.get("schema_version") == 1, "unsupported release schema")
     require(targets.get("schema_version") == 1, "unsupported target schema")
@@ -191,6 +238,8 @@ def validate(release, targets, ready=False, scope="release"):
                 missing.append(f"operations.{entry}")
             else:
                 validate_operation(stage, operation, targets)
+                if (ready or release["state"] == "ready") and scope not in ("infra-plan", "infra-apply"):
+                    verify_artifact_binding(stage, entry, operation, release["components"][project["component"]])
             if project.get("name") is None:
                 missing.append(f"projects.{entry}.name")
             else:
@@ -344,8 +393,10 @@ def publish_release(release, targets):
     return {"VELNOR_RELEASE_KEY": key, "VELNOR_RELEASE_VERSION": version}
 
 
-def execute_stage(stage, release, targets, context, plan_sha="", timeout=3300):
-    results = []
+def execute_stage(stage, release, targets, context, plan_sha="", timeout=3300, *, results=None):
+    # Preserve counts for earlier projects even if a later project in this stage fails.
+    if results is None:
+        results = []
     release_address = publish_release(release, targets)
     for name in release["stages"][stage]:
         binding = targets["projects"][name]
@@ -372,7 +423,7 @@ def execute_stage(stage, release, targets, context, plan_sha="", timeout=3300):
                                                    for k, v in values.items()],
                      timeoutInMinutesOverride=50, queuedTimeoutInMinutesOverride=5)
         build_id = result["build"]["id"]
-        print(f"{stage}: {name}: {build_id}", flush=True)
+        print(f"Started {stage} operation", flush=True)
         deadline = time.monotonic() + timeout
         try:
             while True:
@@ -381,7 +432,7 @@ def execute_stage(stage, release, targets, context, plan_sha="", timeout=3300):
                 build = builds[0]
                 status = build["buildStatus"]
                 if status != "IN_PROGRESS":
-                    require(status == "SUCCEEDED", f"{stage}/{name} failed: {status}; inspect {build_id}")
+                    require(status == "SUCCEEDED", f"{stage} failed: {status}, inspect private CodeBuild logs")
                     break
                 require(time.monotonic() < deadline, f"{stage}/{name} timed out")
                 time.sleep(15)
@@ -389,17 +440,20 @@ def execute_stage(stage, release, targets, context, plan_sha="", timeout=3300):
             aws("codebuild", "stop-build", id=build_id)
             raise
         require(build.get("resolvedSourceVersion") == component["source_sha"], "CodeBuild resolved wrong source SHA")
-        receipt, address = load_receipt(build, {"schema_version": 1, "stage": stage,
+        receipt, _ = load_receipt(build, {"schema_version": 1, "stage": stage,
             "build_id": build_id, "source_sha": component["source_sha"],
             "release_sha256": digest(release), "targets_sha256": digest(targets),
             "controller_run": context, "project_binding": name, "controller_sha": os.environ["GITHUB_SHA"]}, targets)
+        verified = {"stage": stage}
         if stage == "infra-plan":
             require(HASH.fullmatch(receipt.get("plan_sha256", "")), "plan receipt must pin saved plan checksum")
+            verified["plan_sha256"] = receipt["plan_sha256"]
         if stage == "infra-apply":
             require(receipt.get("applied_plan_sha256") == plan_sha, "applied plan does not match reviewed plan")
+            verified["applied_plan_sha256"] = plan_sha
         if stage == "migration-check":
             require(receipt.get("destructive_changes") is False, "destructive migrations require a separate reviewed procedure")
-        results.append({"project": name, "build_id": build_id, "receipt": address, "result": receipt})
+        results.append(verified)
     return results
 
 
@@ -433,12 +487,13 @@ def main():
     else:
         from dispatch import private_inputs
         release, targets = private_inputs(github, args.operation)
-        summary = "Approved private bundle SHA256: " + os.environ["PRODUCTION_BUNDLE_SHA256"]
+        summary = None
     validate(release, targets, ready=args.operation != "preview", scope=args.operation)
-    print(summary)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write(summary)
+    if summary is not None:
+        print(summary)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                f.write(summary)
     if args.operation == "preview":
         return
     if args.operation in ("release", "infra-apply"):
@@ -470,17 +525,21 @@ def main():
     results = []
     try:
         for stage in stages:
-            results.extend(execute_stage(stage, release, targets, context, args.plan_sha256))
+            execute_stage(stage, release, targets, context, args.plan_sha256, results=results)
     finally:
-        # CodeBuild owns durable failure logs; this summary contains only evidence addresses.
+        # Detailed receipts stay in the private, versioned evidence bucket.
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-                f.write("\n## Completed stages\n```json\n" + json.dumps(results, indent=2) + "\n```\n")
+                f.write(public_summary(results))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (GateError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except subprocess.SubprocessError:
+        # CLI exception messages may contain the entire private command payload.
+        print("Production command failed. Check private execution records.", file=sys.stderr)
+        sys.exit(1)
+    except (GateError, ValueError, KeyError, TypeError) as exc:
         print(f"Production gate failed: {exc}", file=sys.stderr)
         sys.exit(1)

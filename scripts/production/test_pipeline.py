@@ -1,4 +1,5 @@
 """Failure-path tests for the production controller and executable adapters."""
+import base64
 import copy
 import json
 import os
@@ -54,6 +55,11 @@ def ready(draft):
             if stage in ("migration-check", "migrate"):
                 op["migration_set_sha256"] = HASH
         r["operations"][name] = op
+        inventory = r["components"][b["component"]]["artifacts"]
+        if stage == "web":
+            inventory.append({"kind": "s3", **op["artifact"]})
+        elif "images" in op:
+            inventory.append({"kind": "ecr", "uri": IMAGE})
     return r, t
 
 
@@ -183,7 +189,7 @@ def test_stage_waits_and_verifies_receipt(ready, monkeypatch, status, receipt_er
         with pytest.raises(p.GateError):
             p.execute_stage("migration-check", r, t, "123-1")
     else:
-        assert len(p.execute_stage("migration-check", r, t, "123-1")) == 1
+        assert p.execute_stage("migration-check", r, t, "123-1") == [{"stage": "migration-check"}]
     assert sum(x[0] == "batch-get-builds" for x in calls) == 2
 
 
@@ -315,3 +321,111 @@ def test_production_workflows_share_lock_and_have_no_actions():
         assert doc["jobs"]["execute"]["needs"] == "preview"
         assert "id-token" not in doc.get("permissions", {})
         assert all("uses" not in s for j in doc["jobs"].values() for s in j["steps"])
+
+
+@pytest.mark.parametrize("change", ["empty", "web-zip", "web-source", "image", "sidecar", "binding"])
+def test_operation_matches_repository_lock(ready, change):
+    r, t = ready
+    web = r["operations"]["web"]
+    task = r["operations"]["migrate"]
+    other = "c" * 64
+    if change == "empty":
+        r["components"][t["projects"]["web"]["component"]]["artifacts"] = []
+    elif change == "web-zip":
+        web["artifact"]["sha256"] = other
+    elif change == "web-source":
+        web["build_metadata"]["source_sha"] = "c" * 40
+    elif change == "binding":
+        r["components"][t["projects"]["web"]["component"]]["artifacts"][0]["bindings"] = ["admin-web"]
+    else:
+        task["images"]["main" if change == "image" else "sidecar"] = IMAGE.replace(HASH, other)
+    with pytest.raises(p.GateError, match="release"):
+        p.validate(r, t, ready=True)
+
+
+def test_lambda_code_matches_promoted_zip():
+    op = {"kind": "lambda-alias", "code_sha256": base64.b64encode(bytes.fromhex(HASH)).decode()}
+    component = {"artifacts": [{"kind": "s3", "sha256": HASH, "bindings": ["cleanup"]}]}
+    p.verify_artifact_binding("backend", "cleanup", op, component)
+    with pytest.raises(p.GateError, match="Lambda checksum"):
+        p.verify_artifact_binding("backend", "reminder", op, component)
+    op["code_sha256"] = base64.b64encode(bytes.fromhex("a" * 64)).decode()
+    with pytest.raises(p.GateError, match="Lambda checksum"):
+        p.verify_artifact_binding("backend", "cleanup", op, component)
+
+
+def test_ambiguous_zip_inventory_requires_explicit_binding():
+    op = {"kind": "lambda-alias", "code_sha256": base64.b64encode(bytes.fromhex(HASH)).decode()}
+    inventory = [{"kind": "s3", "sha256": h} for h in (HASH, "a" * 64)]
+    with pytest.raises(p.GateError, match="Lambda checksum"):
+        p.verify_artifact_binding("backend", "cleanup", op, {"artifacts": inventory})
+    inventory[0]["bindings"] = ["cleanup", "cleanup-verify"]
+    p.verify_artifact_binding("backend", "cleanup-verify", op, {"artifacts": inventory})
+
+
+def test_same_image_digest_promoted_across_registries():
+    op = {"images": {"main": IMAGE}}
+    source = IMAGE.replace(ACCOUNT, "987654321012")
+    p.verify_artifact_binding("verify", "test", op, {"artifacts": [{"kind": "ecr", "uri": source}]})
+
+
+@pytest.mark.parametrize("stage,field", [("infra-plan", "plan_sha256"), ("infra-apply", "applied_plan_sha256")])
+def test_public_summary_only_shows_verified_plan_hashes(stage, field):
+    other = "c" * 64
+    private = {"stage": "backend", "project": "private", "build_id": "private",
+               "receipt": {"bucket": "private"}, "evidence": {"verified": "private"},
+               "plan_sha256": other, "applied_plan_sha256": other}
+    summary = p.public_summary([private, {"stage": stage, field: HASH},
+                                {"stage": stage, field: "private"}])
+    assert summary.splitlines() == ["", "## Completed production operations",
+                                    "Verified receipts: 3", f"{field}: {HASH}"]
+
+
+def test_failed_release_summary_contains_only_verified_count(ready, monkeypatch, tmp_path, capsys):
+    import dispatch
+    import release_gate
+    r, t = ready
+    path = tmp_path / "summary"
+    for key, value in {"GITHUB_STEP_SUMMARY": str(path), "GITHUB_EVENT_NAME": "workflow_dispatch",
+                       "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+                       "GITHUB_SHA": SHA, "PRODUCTION_PIPELINES_ENABLED": "true"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", ["pipeline.py", "release"])
+    monkeypatch.setattr(dispatch, "private_inputs", lambda *args: ready)
+    monkeypatch.setattr(release_gate, "versions", lambda *args: None)
+    monkeypatch.setattr(release_gate, "approval", lambda *args: None)
+    for key in ("verify_ci", "verify_identity", "verify_project", "ensure_idle", "enforce_window"):
+        monkeypatch.setattr(p, key, lambda *args: None)
+
+    def build(service, action, **kwargs):
+        if action == "start-build":
+            return {"build": {"id": "private:build"}}
+        assert action == "batch-get-builds"
+        return {"builds": [{"buildStatus": "SUCCEEDED", "resolvedSourceVersion": SHA}]}
+
+    def receipt(build, expected, targets):
+        if expected["stage"] == "backend" and expected["project_binding"] == r["stages"]["backend"][1]:
+            raise p.GateError("receipt verification failed")
+        return {**expected, "evidence": {"nested": "private"}, "plan_sha256": HASH,
+                "destructive_changes": False}, {"bucket": "private"}
+
+    monkeypatch.setattr(p, "aws", build)
+    monkeypatch.setattr(p, "load_receipt", receipt)
+    with pytest.raises(p.GateError, match="receipt verification failed"):
+        p.main()
+    verified = sum(len(r["stages"][stage]) for stage in ("migration-check", "migrate")) + 1
+    assert path.read_text().splitlines() == ["", "## Completed production operations",
+                                             f"Verified receipts: {verified}"]
+    assert "private" not in capsys.readouterr().out
+
+
+def test_mismatched_digest_blocks_before_approval_or_cloud(ready, monkeypatch):
+    import dispatch
+    r, t = ready
+    r["operations"]["web"]["artifact"]["sha256"] = "c" * 64
+    monkeypatch.setattr(sys, "argv", ["pipeline.py", "release"])
+    monkeypatch.setattr(dispatch, "private_inputs", lambda *args: ready)
+    monkeypatch.setattr(p, "aws", lambda *args, **kwargs: pytest.fail("unexpected AWS access"))
+    monkeypatch.setattr(p, "github", lambda *args: pytest.fail("unexpected GitHub access"))
+    with pytest.raises(p.GateError, match="web checksum"):
+        p.main()
