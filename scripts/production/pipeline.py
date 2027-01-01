@@ -122,12 +122,13 @@ def validate_operation(stage, op, targets):
             require(HASH.fullmatch(op.get("migration_set_sha256", "")), "migration set checksum required")
 
 
-def verify_artifact_binding(stage, entry, op, component):
+def verify_artifact_binding(stage, entry, op, component, supplement=None):
     """Match deployed bytes to the reviewed repository inventory, across account copies."""
     if stage in ("infra-plan", "infra-apply"):
+        require(supplement is None, "infrastructure cannot use supplementary evidence")
         return
     inventory = component.get("artifacts")
-    require(inventory, f"no release artifacts for {entry}")
+    require(isinstance(inventory, list) and (inventory or supplement), f"no release artifacts for {entry}")
     # Multiple ZIPs can belong to one repository. Disambiguate by project key.
     multiple_archives = len({a["sha256"] for a in inventory if a["kind"] == "s3"}) > 1
     allowed = []
@@ -143,6 +144,42 @@ def verify_artifact_binding(stage, entry, op, component):
                 continue
         allowed.append(artifact)
     objects = {a["sha256"] for a in allowed if a["kind"] == "s3"}
+    # This is the operation-side check. release_gate independently reads the
+    # immutable release and verifies the evidence before any cloud access.
+    if supplement is not None:
+        require(isinstance(supplement, dict) and stage != "web", "unsupported supplementary evidence")
+        if stage == "backend" and op.get("kind") == "lambda-alias":
+            require(not allowed and supplement.get("kind") == "s3" and
+                    set(supplement) == {"kind", "sha256", "bucket", "key", "version_id"} and
+                    all(isinstance(v, str) and v.strip() and v == v.strip() for v in supplement.values()) and
+                    supplement["version_id"].lower() != "null" and HASH.fullmatch(supplement["sha256"]),
+                    "versioned supplementary package required")
+            function_name = entry.removeprefix("lambda-").removeprefix("dev-")
+            require(op.get("function", "").endswith(":velnor-prod-" + function_name),
+                    "supplementary package belongs to a different function")
+            objects = {supplement["sha256"]}
+        else:
+            require(supplement.get("kind") == "ecr" and
+                    set(supplement) == {"kind", "container", "digest", "payload", "signature"} and
+                    all(isinstance(v, str) and v for v in supplement.values()) and
+                    re.fullmatch(r"sha256:[0-9a-f]{64}", supplement["digest"]),
+                    "signed supplementary image required")
+            family = op.get("task_definition", "").rsplit("/", 1)[-1].rsplit(":", 1)[0]
+            require(family == "velnor-prod-" + entry, "supplementary task family mismatch")
+            slot = "adot-collector" if stage == "backend" else op.get("container")
+            require(supplement["container"] == slot, "wrong supplementary container")
+            expected = {slot: supplement["digest"]}
+            if stage == "backend":
+                require(op.get("service") == "velnor-prod-" + entry, "supplementary service mismatch")
+            if stage == "backend" and entry != "adot":
+                require(len(allowed) == 1 and allowed[0]["kind"] == "ecr" and
+                        allowed[0].get("bindings") == [entry], "bound service image required")
+                expected["velnor-" + entry] = allowed[0]["uri"].split("@")[1]
+            else:
+                require(not allowed, "supplement cannot override existing artifacts")
+            require({k: v.split("@")[-1] for k, v in op["images"].items()} == expected,
+                    "supplementary image set differs from release")
+            return
     if stage == "web":
         require(op["build_metadata"]["source_sha"] == component["source_sha"],
                 f"web source differs from release lock for {entry}")
@@ -223,6 +260,12 @@ def validate(release, targets, ready=False, scope="release"):
                     require(artifact.get("bucket") and artifact.get("key") and
                             artifact.get("version_id") not in (None, "", "null") and
                             HASH.fullmatch(artifact.get("sha256", "")), "S3 artifact must pin version and checksum")
+    supplements = release.get("supplementary_evidence", {})
+    require(isinstance(supplements, dict) and all(
+        isinstance(proof, dict) and entry in projects and
+        projects[entry].get("stage") in ("backend", "migration-check", "migrate", "verify") and
+        entry in release["stages"][projects[entry]["stage"]] and release.get("operations", {}).get(entry)
+        for entry, proof in supplements.items()), "orphan or unsupported supplementary evidence")
     for stage, entries in release["stages"].items():
         require(isinstance(entries, list) and entries, f"stage cannot be empty: {stage}")
         require(len(set(entries)) == len(entries), f"duplicate stage entry: {stage}")
@@ -239,7 +282,8 @@ def validate(release, targets, ready=False, scope="release"):
             else:
                 validate_operation(stage, operation, targets)
                 if (ready or release["state"] == "ready") and scope not in ("infra-plan", "infra-apply"):
-                    verify_artifact_binding(stage, entry, operation, release["components"][project["component"]])
+                    verify_artifact_binding(stage, entry, operation, release["components"][project["component"]],
+                                            supplements.get(entry))
             if project.get("name") is None:
                 missing.append(f"projects.{entry}.name")
             else:
@@ -306,6 +350,20 @@ def verify_identity(targets):
     require(os.environ["AWS_REGION"] == targets["region"], "AWS region mismatch")
     require(aws("s3api", "get-bucket-versioning", Bucket=targets["receipt_bucket"]).get("Status") == "Enabled",
             "receipt bucket must have versioning enabled")
+
+
+def verify_package_versions(release, targets):
+    """Read back the exact retained destination version before any mutation."""
+    for proof in release.get("supplementary_evidence", {}).values():
+        if proof["kind"] != "s3":
+            continue
+        head = aws("s3api", "head-object", Bucket=proof["bucket"], Key=proof["key"],
+                   VersionId=proof["version_id"], ChecksumMode="ENABLED",
+                   ExpectedBucketOwner=targets["account_id"])
+        require(head.get("VersionId") == proof["version_id"] and
+                head.get("ServerSideEncryption") == "aws:kms" and
+                head.get("ChecksumSHA256") == base64.b64encode(bytes.fromhex(proof["sha256"])).decode(),
+                "supplementary package readback failed")
 
 
 def verify_project(binding, component, targets):
@@ -505,12 +563,14 @@ def main():
     if args.operation in ("infra-plan", "infra-apply"):
         selected_components = {targets["projects"][x]["component"] for x in release["stages"][args.operation]}
     from release_gate import approval, versions
-    versions(github, release, selected_components)
+    versions(github, release, selected_components, targets)
     verify_ci(release, selected_components)
     if args.operation == "check-ci":
         return
     approval(github, read_json(ROOT / "production/policy.json"))
     verify_identity(targets)
+    if args.operation == "release":
+        verify_package_versions(release, targets)
     require(args.operation != "infra-apply" or HASH.fullmatch(args.plan_sha256),
             "infra-apply requires the reviewed saved plan SHA256")
     context = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
