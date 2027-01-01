@@ -429,3 +429,89 @@ def test_mismatched_digest_blocks_before_approval_or_cloud(ready, monkeypatch):
     monkeypatch.setattr(p, "github", lambda *args: pytest.fail("unexpected GitHub access"))
     with pytest.raises(p.GateError, match="web checksum"):
         p.main()
+
+
+def test_supplement_binds_collector_and_service_to_exact_container_names():
+    collector = IMAGE.replace(HASH, "a" * 64)
+    evidence = dict(kind="ecr", digest="sha256:" + "a" * 64, container="adot-collector",
+                    payload="c3ludGhldGlj", signature="c3ludGhldGlj")
+    component = {"artifacts": [{"kind": "ecr", "uri": IMAGE, "bindings": ["sample"]}]}
+    images = {"velnor-sample": IMAGE, "adot-collector": collector}
+    op = {"kind": "ecs-service", "service": "velnor-prod-sample", "images": images,
+          "task_definition": "stub/velnor-prod-sample:1"}
+    p.verify_artifact_binding("backend", "sample", op, component, evidence)
+    for field in ("task_definition", "service"):
+        with pytest.raises(p.GateError):
+            p.verify_artifact_binding("backend", "sample", {**op, field: "other"}, component, evidence)
+    for invalid in ({"velnor-sample": collector, "adot-collector": IMAGE},
+                    {"velnor-sample": IMAGE}, {"adot-collector": collector},
+                    {**images, "extra": IMAGE}, {**images, "adot-collector": IMAGE}):
+        with pytest.raises(p.GateError):
+            p.verify_artifact_binding("backend", "sample", {**op, "images": invalid}, component, evidence)
+
+    standalone = {"kind": "ecs-service", "service": "velnor-prod-adot", "images": {"adot-collector": collector},
+                  "task_definition": "stub/velnor-prod-adot:1"}
+    p.verify_artifact_binding("backend", "adot", standalone, {"artifacts": []}, evidence)
+    with pytest.raises(p.GateError):
+        p.verify_artifact_binding("backend", "adot", op, {"artifacts": []}, evidence)
+
+
+def test_supplement_requires_exact_lambda_bytes_and_cannot_override_inventory():
+    evidence = dict(kind="s3", sha256="a" * 64, bucket="<private>", key="object", version_id="v1")
+    op = {"kind": "lambda-alias", "function": "stub:velnor-prod-sample",
+          "code_sha256": base64.b64encode(bytes.fromhex(evidence["sha256"])).decode()}
+    p.verify_artifact_binding("backend", "lambda-sample", op, {"artifacts": []}, evidence)
+    with pytest.raises(p.GateError):
+        p.verify_artifact_binding("backend", "lambda-sample", op, {"artifacts": []}, {**evidence, "sha256": HASH})
+    locked = {"artifacts": [{**evidence, "sha256": HASH, "bindings": ["lambda-sample"]}]}
+    with pytest.raises(p.GateError):
+        p.verify_artifact_binding("backend", "lambda-sample", op, locked, evidence)
+
+
+@pytest.mark.parametrize("entry", ["web", "admin-web"])
+def test_supplement_cannot_supply_web_build(entry):
+    evidence = dict(kind="s3", sha256="a" * 64, bucket="<private>", key="object", version_id="v1")
+    op = {"build_metadata": {"source_sha": SHA}, "artifact": evidence}
+    with pytest.raises(p.GateError):
+        p.verify_artifact_binding("web", entry, op, {"source_sha": SHA, "artifacts": []}, evidence)
+
+
+def test_verified_zip_readback_is_version_and_owner_scoped(monkeypatch):
+    proof = dict(kind="s3", bucket="<private>", key="object", sha256=HASH, version_id="v1")
+    release = {"supplementary_evidence": {"lambda-sample": proof}}
+    response = dict(VersionId="v1", ServerSideEncryption="aws:kms",
+                    ChecksumSHA256=base64.b64encode(bytes.fromhex(HASH)).decode())
+
+    def head(service, action, **request):
+        assert (service, action) == ("s3api", "head-object")
+        assert request == dict(Bucket=proof["bucket"], Key=proof["key"], VersionId="v1",
+                               ExpectedBucketOwner=ACCOUNT, ChecksumMode="ENABLED")
+        return response
+
+    monkeypatch.setattr(p, "aws", head)
+    p.verify_package_versions(release, {"account_id": ACCOUNT})
+    for field in list(response):
+        value = response.pop(field)
+        with pytest.raises(p.GateError):
+            p.verify_package_versions(release, {"account_id": ACCOUNT})
+        response[field] = value
+
+
+def test_supplement_requires_a_concrete_version_and_function():
+    proof = dict(kind="s3", bucket="<private>", key="object", sha256=HASH, version_id="v1")
+    op = dict(kind="lambda-alias", function="stub:velnor-prod-sample",
+              code_sha256=base64.b64encode(bytes.fromhex(HASH)).decode())
+    for change in ({"version_id": "null"}, {"version_id": ""}, {"version_id": None},
+                   {"verified": True}, {"key": "  "}):
+        with pytest.raises(p.GateError):
+            p.verify_artifact_binding("backend", "lambda-sample", op, {"artifacts": []}, {**proof, **change})
+    with pytest.raises(p.GateError):
+        p.verify_artifact_binding("backend", "lambda-other", op, {"artifacts": []}, proof)
+
+
+@pytest.mark.parametrize("entry", ["unused", "infra-plan", "web", "admin-web"])
+def test_unusable_supplement_not_ignored(ready, entry):
+    release, targets = ready
+    release["supplementary_evidence"] = {entry: {}}
+    with pytest.raises(p.GateError, match="unsupported"):
+        p.validate(release, targets, ready=True)
