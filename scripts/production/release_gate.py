@@ -16,20 +16,29 @@ from pipeline import require
 def approval(github, policy):
     repo = os.environ.get('GITHUB_REPOSITORY')
     require(repo == 'VelnorLabs/.github', 'production approval must belong to central controller')
-    require(os.environ.get('GITHUB_RUN_ATTEMPT') == '1', 'start a new dispatch for a fresh production approval; do not rerun')
+    require(os.environ.get('GITHUB_RUN_ATTEMPT') == '1', 'a fresh dispatch is required for production approval')
+    actor = os.environ.get('GITHUB_ACTOR', '').lower()
     reviewer = policy.get('production_approver', '').lower()
-    require(reviewer == 'velnor-ai', 'explicit production approver required')
+    require(actor == policy.get('production_operator', '').lower() == 'velnor-ai'
+            and os.environ.get('GITHUB_TRIGGERING_ACTOR', '').lower() == actor,
+            'invalid production operator')
+    require(reviewer == 'vsusheel' and reviewer != actor, 'independent production reviewer required')
     root = '/repos/' + repo
-    environment = github(root + '/environments/production')
-    rules = environment.get('protection_rules', [])
-    reviewers = [r['reviewer'].get('login', '').lower() for rule in rules if rule.get('type') == 'required_reviewers'
-                 for r in rule.get('reviewers', []) if r.get('type') == 'User']
-    require(reviewers == [reviewer], 'production environment must require Velnor-ai approval')
-    require(environment.get('can_admins_bypass') is False, 'production administrator bypass must be disabled')
-    reviews = github(f"{root}/actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
-    matching = [review for review in reviews if review.get('user', {}).get('login', '').lower() == reviewer and
-                any(env.get('name') == 'production' for env in review.get('environments', []))]
-    require(matching and all(review.get('state') == 'approved' for review in matching), 'this run needs explicit Velnor-ai production approval')
+    env = github(root + '/environments/production')
+    rules = [r for r in env.get('protection_rules', []) if r.get('type') == 'required_reviewers']
+    require(len(rules) == 1 and rules[0].get('prevent_self_review') is True,
+            'production must prevent self-review')
+    allowed = rules[0].get('reviewers', [])
+    require(len(allowed) == 1 and allowed[0].get('type') == 'User'
+            and allowed[0].get('reviewer', {}).get('login', '').lower() == reviewer,
+            'unexpected production reviewer')
+    require(env.get('can_admins_bypass') is False, 'production administrator bypass must be disabled')
+    approvals = github(f"{root}/actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
+    matching = [review for review in approvals
+                if any(e.get('name') == 'production' for e in review.get('environments', []))]
+    require(matching and all(r.get('state') == 'approved' and
+                             r.get('user', {}).get('login', '').lower() == reviewer for r in matching),
+            'independent approval required for this production run')
 
 
 def verify_reviewed_evidence(github, published, lock):

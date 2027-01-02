@@ -2,34 +2,86 @@ import base64
 import copy
 import hashlib
 import json
+from pathlib import Path
+
 import pytest
 import release_gate as g
 from pipeline import GateError
 
 @pytest.fixture
 def approval_api(monkeypatch):
-    monkeypatch.setenv('GITHUB_REPOSITORY','VelnorLabs/.github')
-    monkeypatch.setenv('GITHUB_RUN_ATTEMPT','1')
-    monkeypatch.setenv('GITHUB_RUN_ID','12')
-    environment={'can_admins_bypass':False,'protection_rules':[{'type':'required_reviewers','reviewers':[{'type':'User','reviewer':{'login':'Velnor-ai'}}]}]}
-    reviews=[{'state':'approved','user':{'login':'velnor-ai'},'environments':[{'name':'production'}]}]
-    return environment,reviews
+    for name, value in {
+        "GITHUB_REPOSITORY": "VelnorLabs/.github", "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_RUN_ID": "12", "GITHUB_ACTOR": "Velnor-ai", "GITHUB_TRIGGERING_ACTOR": "velnor-ai",
+    }.items():
+        monkeypatch.setenv(name, value)
+    rule = {"type": "required_reviewers", "prevent_self_review": True,
+            "reviewers": [{"type": "User", "reviewer": {"login": "vsusheel"}}]}
+    environment = {"can_admins_bypass": False, "protection_rules": [rule, {"type": "branch_policy"}]}
+    reviews = [{"state": "approved", "user": {"login": "vsusheel"},
+                "environments": [{"name": "production"}]}]
+    policy = json.loads((Path(__file__).resolve().parents[2] / "production/policy.json").read_text())
+
+    def api(path):
+        if path == "/repos/VelnorLabs/.github/environments/production":
+            return environment
+        assert path == "/repos/VelnorLabs/.github/actions/runs/12/approvals"
+        return reviews
+
+    return environment, reviews, policy, api
+
 
 def test_approval(approval_api):
-    env,reviews=approval_api
-    g.approval(lambda path: reviews if path.endswith('/approvals') else env, {'production_approver':'Velnor-ai'})
+    _, _, policy, api = approval_api
+    g.approval(api, policy)
 
-@pytest.mark.parametrize('mutation', ['missing','bypass','wrong-user','rejected','wrong-environment','rerun'])
-def test_fail_closed(approval_api,monkeypatch,mutation):
-    env,reviews=approval_api
-    if mutation=='missing': env['protection_rules']=[]
-    if mutation=='bypass': env['can_admins_bypass']=True
-    if mutation=='wrong-user': reviews[0]['user']['login']='someone'
-    if mutation=='rejected': reviews[0]['state']='rejected'
-    if mutation=='wrong-environment': reviews[0]['environments']=[{'name':'development'}]
-    if mutation=='rerun': monkeypatch.setenv('GITHUB_RUN_ATTEMPT','2')
+
+@pytest.mark.parametrize("mutation", [
+    "missing", "extra-user", "extra-team", "bypass", "missing-bypass", "self-review", "missing-self",
+    "prior-reviewer", "wrong-user", "rejected", "wrong-environment", "rerun", "absent", "other-trigger",
+    "same-actor", "swapped-policy", "mixed", "duplicate-rule",
+])
+def test_fail_closed(approval_api, monkeypatch, mutation):
+    env, reviews, policy, api = approval_api
+    rule = env["protection_rules"][0]
+    if mutation == "missing":
+        env["protection_rules"] = []
+    elif mutation in ("extra-user", "extra-team"):
+        rule["reviewers"].append({"type": mutation[6:].title(), "reviewer": {"login": "someone"}})
+    elif mutation == "bypass":
+        env["can_admins_bypass"] = True
+    elif mutation == "missing-bypass":
+        del env["can_admins_bypass"]
+    elif mutation == "self-review":
+        rule["prevent_self_review"] = False
+    elif mutation == "missing-self":
+        del rule["prevent_self_review"]
+    elif mutation == "prior-reviewer":
+        rule["reviewers"][0]["reviewer"]["login"] = "velnor-ai"
+    elif mutation == "wrong-user":
+        reviews[0]["user"]["login"] = "velnor-ai"
+    elif mutation == "rejected":
+        reviews[0]["state"] = "rejected"
+    elif mutation == "wrong-environment":
+        reviews[0]["environments"] = [{"name": "development"}]
+    elif mutation == "rerun":
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    elif mutation == "absent":
+        reviews.clear()
+    elif mutation == "other-trigger":
+        monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "someone")
+    elif mutation == "same-actor":
+        monkeypatch.setenv("GITHUB_ACTOR", "vsusheel")
+        monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "vsusheel")
+    elif mutation == "swapped-policy":
+        policy.update(production_operator="vsusheel", production_approver="velnor-ai")
+    elif mutation == "mixed":
+        reviews.append(dict(reviews[0], user={"login": "someone"}))
+    elif mutation == "duplicate-rule":
+        env["protection_rules"].append(rule)
     with pytest.raises(GateError):
-        g.approval(lambda path:reviews if path.endswith('/approvals') else env, {'production_approver':'Velnor-ai'})
+        g.approval(api, policy)
+
 
 @pytest.mark.parametrize('mutation',[None,'mutable','sha','checksum','artifact'])
 def test_version_identity(mutation, monkeypatch):

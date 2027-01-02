@@ -58,6 +58,10 @@ jobs:
           if [[ "$OPERATION" == preview ]]; then
             python3 scripts/production/pipeline.py preview --release "$RELEASE_FILE"
           else
+            if [[ "${GITHUB_ACTOR,,}" != velnor-ai || "${GITHUB_TRIGGERING_ACTOR,,}" != velnor-ai ]]; then
+              echo "::error::Only velnor-ai may start a Production run."
+              exit 1
+            fi
             [[ "$REQUESTED_BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]]
             printf 'Review private bundle SHA256: %s\n' "$REQUESTED_BUNDLE_SHA256" >> "$GITHUB_STEP_SUMMARY"
           fi
