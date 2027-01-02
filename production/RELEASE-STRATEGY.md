@@ -217,10 +217,9 @@ contracts, minor for backward-compatible features, patch for compatible fixes.
    `release_lock_sha256`, CI reference and matching artifacts. Unchanged components
    retain their prior versions. Generate/review the production-to-candidate delta.
    A changed candidate is a new RC/manifest review, never a moved version tag.
-7. After readiness, manually dispatch the central workflow on main. The protected
-   `production` environment must require exactly `Velnor-ai` and disable admin
-   bypass. The controller also checks the run's approval history before AWS access.
-   Use a fresh dispatch after failures; reruns are blocked to avoid stale approval.
+7. After readiness, `velnor-ai` dispatches the central workflow on main.
+   The controller verifies that `vsusheel` approved the current Production
+   deployment before AWS access. Start a fresh dispatch after any failure.
 8. Observe staged execution receipts and final onboarding verification. Record
    actual deployed versions, time, approver, run IDs and manifest digest. A partial
    rollout is a mixed inventory until every required stage is verified.
@@ -239,10 +238,10 @@ contracts, minor for backward-compatible features, patch for compatible fixes.
   repository protection depends on the organization's GitHub plan; pipeline checks
   are not a substitute for repository governance or protection against a malicious
   administrator. Audit effective settings before the first release.
-- Configure `.github` production required reviewer `Velnor-ai`, disable admin bypass,
-  and restrict deployment branches to main. Self-review prevention can only be
-  enabled if a different identity initiates the workflow; do not inadvertently
-  deadlock the sole named approver. The job still requires an explicit approval.
+- Make `vsusheel` the sole required reviewer for the `.github` production
+  environment. Require self-review prevention, disallow administrator bypass
+  and restrict deployment branches to main. Only `velnor-ai` may initiate
+  Production operations.
 - Give the production source-read token read access to release metadata, Actions,
   and environment approval history. Separate publisher contents-write permissions
   from production OIDC roles; publishers have no production cloud credentials.

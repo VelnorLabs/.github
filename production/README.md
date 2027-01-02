@@ -18,7 +18,8 @@ Nineteen platform repositories now have prepared release-workflow callers. Each
 uses reviewed release-lock PRs and immutable `release/vX.Y.Z` releases; native
 package versions remain separate. The platform manifest pins those versions,
 source SHAs, artifacts and lock checksums. Production checks published release
-evidence and requires `Velnor-ai` approval for the current workflow run.
+evidence. Only `velnor-ai` can start an infrastructure plan, apply or release.
+Each run requires a fresh approval by `vsusheel`. Offline previews remain available.
 Activation settings and remaining operational gates are listed in
 [RELEASE-STRATEGY.md](RELEASE-STRATEGY.md). These are prepared pipelines, not an
 assertion that production infrastructure or release evidence is ready.
@@ -85,11 +86,10 @@ tags, absent stages, wrong account resources, and unversioned Web artifacts.
    - access to private GitHub source via the configured CodeBuild connection;
    - VPC/private subnet connectivity where needed, scoped task-role passing,
      no development access, no webhook/automatic release trigger.
-5. Configure the public controller repository's `production` environment:
-   required reviewers, main-only branch selection, prevent self-review where
-   staffing permits, and disallow bypass where supported. Setting
-   `environment: production` in YAML does **not** create these protection rules.
-   Required-reviewer availability depends on repository visibility and plan.
+5. In Settings → Environments → `production`, keep only the user `vsusheel`
+   under Required reviewers. Select Prevent self-review, disable administrator
+   bypass and restrict deployment branches to `main`. Save the rules before
+   `velnor-ai` starts a new run. A pull request approval cannot approve a deployment.
 6. Set environment variables `PRODUCTION_ACCOUNT_ID`, `PRODUCTION_AWS_REGION`,
    `PRODUCTION_ROLE_ARN` (a `velnor-prod-*` role). Its OIDC trust must bind the
    actual subject for `VelnorLabs/.github` and the `production` environment,

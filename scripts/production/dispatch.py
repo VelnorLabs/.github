@@ -28,6 +28,9 @@ def require_dispatch(operation):
           and env.get("GITHUB_WORKFLOW_SHA") == env.get("GITHUB_SHA")
           and re.fullmatch("[0-9a-f]{40}", env.get("GITHUB_SHA", "")),
           "fresh deployment dispatch from the approved GitHub workflow required")
+    check(env.get("GITHUB_ACTOR", "").lower() == "velnor-ai"
+          and env.get("GITHUB_TRIGGERING_ACTOR", "").lower() == "velnor-ai",
+          "only the designated operator may initiate production runs")
     check(env.get("PRODUCTION_PIPELINES_ENABLED") == "true", "Production disabled")
     check(not any(env.get(k) for k in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID",
               "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE",
